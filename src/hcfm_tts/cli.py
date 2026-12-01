@@ -13,6 +13,7 @@ from .codec.mimi import MimiCodec
 from .config import Config
 from .data.dataset import ManifestDataset
 from .data.prepare import prepare_dataset
+from .data.text import XVoiceTextTokenizer, validate_checkpoint_text_vocab
 from .inference.synthesize import synthesize
 from .models.hcfm_dit import HCFMDiT
 from .training.train import train
@@ -147,11 +148,18 @@ def infer_main():
     args = parser.parse_args()
     cfg = _config(args.config)
     device = torch.device(args.device)
-    model_cfg = cfg["model"]
+    model_cfg = dict(cfg["model"])
+    text_tokenizer = XVoiceTextTokenizer.from_huggingface(
+        model_cfg["xvoice_hf_repo"],
+        model_cfg.get("xvoice_hf_vocab_file", "XVoice_Base_Stage1/vocab.txt"),
+        revision=model_cfg.get("xvoice_hf_revision", "main"),
+    )
+    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
+    validate_checkpoint_text_vocab(checkpoint, text_tokenizer)
+    model_cfg["text_vocab"] = text_tokenizer.vocab_size
     model = HCFMDiT(512, model_cfg["dim"], model_cfg["depth"], model_cfg["heads"], model_cfg["ff_mult"],
                     model_cfg["text_vocab"], model_cfg["semantic_vocab"], model_cfg["dropout"],
                     model_cfg.get("languages")).to(device)
-    checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
     model.load_state_dict(checkpoint["model"])
     model.eval()
     codec = MimiCodec(cfg["codec"]["hf_repo"], args.device, cfg["codec"]["num_codebooks"])
@@ -165,5 +173,6 @@ def infer_main():
                      remask_rate=cfg["flow"]["remask_rate"], remask_start=cfg["flow"]["remask_start"],
                      remask_end=cfg["flow"]["remask_end"],
                      remask_confidence_threshold=cfg["flow"]["remask_confidence_threshold"],
-                     language=args.language, ipa_backend=cfg["train"].get("ipa_backend", "grapheme"))
+                     language=args.language, ipa_backend=cfg["train"].get("ipa_backend", "grapheme"),
+                     text_tokenizer=text_tokenizer)
     torchaudio.save(args.output, wav[0].cpu(), 24000)

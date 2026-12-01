@@ -93,7 +93,7 @@ file consumed by training with `hcfm-train --calibration`.
 - [Kaggle calibration notebook](docs/guides/kaggle_pre_run_calibration.ipynb):
   computes and validates offline calibration vectors and matrices.
 
-Calibration needs audio and the Mimi checkpoint. Text phonemization/language normalization and duration prediction are deliberately exposed as replaceable frontends: the starter pipeline uses byte-level UTF-8 IDs and a target duration estimated from reference speech rate. Replace these with X-Voice's IPA tokenizer and rate predictor for production multilingual use.
+Calibration needs audio and the Mimi checkpoint. Training and inference load the X-Voice `ipa_v6` vocabulary from the same repository and pinned revision as the pretrained DiT. Text is normalized, optionally phonemized by eSpeak, split using `ipa_v6` token boundaries, then mapped to vocabulary IDs; out-of-vocabulary tokens emit a warning and use character fallback, with `<pad>` as the final fallback. Vocabulary IDs remain zero-based, and batch padding uses `-1` as expected by the DiT. The `grapheme` frontend setting skips phonemization but still uses the X-Voice vocabulary. Duration prediction remains a simple character-rate estimate, and the language-specific Chinese, Thai, Japanese, and Korean frontends from upstream X-Voice are not included.
 
 ## Configuration and limitations
 

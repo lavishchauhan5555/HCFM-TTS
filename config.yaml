@@ -9,12 +9,14 @@ model:
   heads: 16
   ff_mult: 2
   text_dim: 512
-  text_vocab: 512
+  text_vocab: 512 # Overridden from the X-Voice vocabulary file at runtime.
   semantic_vocab: 2048
   languages: [bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, id, it, ja, ko, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, th, vi, zh]
   dropout: 0.1
   xvoice_hf_repo: XRXRX/X-Voice
   xvoice_hf_file: XVoice_Base_Stage1/model_600000.safetensors
+  xvoice_hf_vocab_file: XVoice_Base_Stage1/vocab.txt
+  xvoice_hf_revision: 7f24fe778ddf7a47e25d87e5d5153599c1d4d5c2
 flow:
   prompt_noise_std: 0.02
   remask_start: 0.2

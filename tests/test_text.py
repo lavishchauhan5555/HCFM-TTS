@@ -1,26 +1,62 @@
 from pathlib import Path
 import runpy
 
+import pytest
 import torch
 
 
 _text_module = runpy.run_path(
     str(Path(__file__).parents[1] / "src" / "hcfm_tts" / "data" / "text.py")
 )
+XVoiceTextTokenizer = _text_module["XVoiceTextTokenizer"]
 encode_text = _text_module["encode_text"]
 encode_text_batch = _text_module["encode_text_batch"]
+validate_checkpoint_text_vocab = _text_module["validate_checkpoint_text_vocab"]
 
 
-def test_encode_text_preserves_multilingual_utf8_bytes():
-    text = "ʃɕ"
-
-    encoded = encode_text(text, torch.device("cpu"))
-
-    assert encoded.tolist() == [list(text.encode("utf-8"))]
-    assert all(0 <= token < 256 for token in encoded[0].tolist())
+def _tokenizer(tmp_path):
+    vocab_path = tmp_path / "vocab.txt"
+    vocab_path.write_text(" \n<pad>\nh\ne\no\n", encoding="utf-8")
+    return XVoiceTextTokenizer.from_file(vocab_path)
 
 
-def test_encode_text_batch_pads_bytes_without_changing_token_ids():
-    encoded = encode_text_batch(["a", "ʃ"], torch.device("cpu"))
+def test_encode_text_uses_xvoice_vocab_and_ipa_v6_token_boundaries(tmp_path):
+    tokenizer = _tokenizer(tmp_path)
 
-    assert encoded.tolist() == [[ord("a"), -1], list("ʃ".encode("utf-8"))]
+    encoded = encode_text(
+        "[IPA]h|e o",
+        torch.device("cpu"),
+        tokenizer,
+        ipa_backend="phonemizer",
+    )
+
+    assert encoded.tolist() == [[2, 3, 0, 4]]
+    assert tokenizer.vocab_size == 5
+    assert len(tokenizer.vocab_sha256) == 64
+
+
+def test_encode_text_batch_uses_negative_padding_and_warns_for_oov(tmp_path, caplog):
+    tokenizer = _tokenizer(tmp_path)
+
+    encoded = encode_text_batch(
+        ["[IPA]h|e", "[IPA]z"],
+        torch.device("cpu"),
+        tokenizer,
+        ipa_backend="phonemizer",
+    )
+
+    assert encoded.tolist() == [[2, 3], [1, -1]]
+    assert "using character fallback" in caplog.text
+
+
+def test_validate_checkpoint_rejects_legacy_or_different_vocabulary(tmp_path):
+    tokenizer = _tokenizer(tmp_path)
+    checkpoint = {"config": {"model": {
+        "text_vocab": tokenizer.vocab_size,
+        "xvoice_hf_vocab_sha256": tokenizer.vocab_sha256,
+    }}}
+
+    validate_checkpoint_text_vocab(checkpoint, tokenizer)
+    checkpoint["config"]["model"]["xvoice_hf_vocab_sha256"] = "different"
+    with pytest.raises(ValueError, match="different or legacy text tokenizer"):
+        validate_checkpoint_text_vocab(checkpoint, tokenizer)

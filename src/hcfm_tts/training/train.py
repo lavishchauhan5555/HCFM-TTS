@@ -9,7 +9,11 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
 from ..data.dataset import ManifestDataset, collate_cached_features
-from ..data.text import encode_text_batch
+from ..data.text import (
+    XVoiceTextTokenizer,
+    encode_text_batch,
+    validate_checkpoint_text_vocab,
+)
 from ..models.hcfm_dit import HCFMDiT
 from ..models.pretrained import load_xvoice_dit_weights
 from .._training_utils import set_parameters_trainable
@@ -82,6 +86,18 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
     if resume and init_from:
         raise ValueError("Use either resume or init_from, not both.")
 
+    text_tokenizer = XVoiceTextTokenizer.from_huggingface(
+        model_cfg["xvoice_hf_repo"],
+        model_cfg.get("xvoice_hf_vocab_file", "XVoice_Base_Stage1/vocab.txt"),
+        revision=model_cfg.get("xvoice_hf_revision", "main"),
+    )
+    model_cfg["text_vocab"] = text_tokenizer.vocab_size
+    model_cfg["xvoice_hf_vocab_sha256"] = text_tokenizer.vocab_sha256
+    print(
+        f"Loaded X-Voice ipa_v6 vocabulary: {text_tokenizer.vocab_size} tokens "
+        f"from {model_cfg.get('xvoice_hf_vocab_file', 'XVoice_Base_Stage1/vocab.txt')}."
+    )
+
     model = HCFMDiT(
         latent_dim=int(config["codec"].get("latent_dim", 512)),
         dim=model_cfg["dim"], depth=model_cfg["depth"], heads=model_cfg["heads"],
@@ -112,6 +128,7 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
     resume_state = None
     if resume:
         state = torch.load(resume, map_location=device, weights_only=False)
+        validate_checkpoint_text_vocab(state, text_tokenizer)
         if bool(state.get("freeze_pretrained", False)) != freeze_pretrained:
             raise ValueError(
                 "The freeze_pretrained setting differs from the resume checkpoint. "
@@ -124,6 +141,7 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
         resume_state = state
     elif init_from:
         state = torch.load(init_from, map_location=device, weights_only=False)
+        validate_checkpoint_text_vocab(state, text_tokenizer)
         if "model" not in state:
             raise ValueError("init_from must point to an HCFM training checkpoint.")
         model.load_state_dict(state["model"])
@@ -138,9 +156,17 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
         )
         if report.loaded == 0:
             raise RuntimeError("No X-Voice DiT tensors matched. Check checkpoint revision and backbone configuration.")
+        if "text_embed.text_embed.weight" not in report.loaded_parameter_keys:
+            raise RuntimeError(
+                "The X-Voice text embedding did not load. Check that the selected vocab file "
+                "and DiT checkpoint come from the same X-Voice revision."
+            )
         pretrained_source = report.source
         pretrained_parameter_keys = report.loaded_parameter_keys
-        print(f"Loaded {report.loaded} X-Voice DiT tensors; skipped {report.skipped} incompatible tensors from {report.source}.")
+        print(
+            f"Loaded {report.loaded} X-Voice DiT tensors, including the text embedding; "
+            f"skipped {report.skipped} incompatible tensors from {report.source}."
+        )
 
     frozen_count = 0
     if freeze_pretrained:
@@ -239,7 +265,7 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
             masked = (torch.rand_like(semantic.float()) < (1.0 - kappa[:, None])) & target_mask
             semantic_input = semantic.masked_fill(masked, model_cfg["semantic_vocab"])
             texts = encode_text_batch(
-                cpu_batch["texts"], device, cpu_batch["languages"],
+                cpu_batch["texts"], device, text_tokenizer, cpu_batch["languages"],
                 ipa_backend=train_cfg.get("ipa_backend", "grapheme"),
             )
 

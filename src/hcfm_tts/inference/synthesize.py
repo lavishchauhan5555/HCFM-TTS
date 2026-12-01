@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 
 from .._sampling import finalize_semantic_tokens
-from ..data.text import encode_text
+from ..data.text import XVoiceTextTokenizer, encode_text
 from ..models.hcfm_dit import HCFMDiT
 from ..training.calibration import LatentCalibration
 from ..training.flow import cosine_unmask_probability
@@ -15,9 +15,12 @@ def synthesize(model: HCFMDiT, codec, calibration: LatentCalibration, text: str,
                text_cfg: float = 2.0, audio_cfg: float = 2.0, remask_rate: float = 0.15,
                remask_start: float = 0.2, remask_end: float = 0.7,
                remask_confidence_threshold: float = 0.35, language: str = "en",
-               ipa_backend: str = "grapheme"):
+               ipa_backend: str = "grapheme",
+               text_tokenizer: XVoiceTextTokenizer | None = None):
     if steps < 1:
         raise ValueError("steps must be positive.")
+    if text_tokenizer is None:
+        raise ValueError("Synthesis requires the X-Voice vocabulary tokenizer.")
 
     device = next(model.parameters()).device
     if reference.ndim == 2:
@@ -35,7 +38,7 @@ def synthesize(model: HCFMDiT, codec, calibration: LatentCalibration, text: str,
     acoustic[:, :ref_len] = calibration.whiten(reference_residual)
     semantic = torch.full((1, total_len), codec.model.cardinality, dtype=torch.long, device=device)
     semantic[:, :ref_len] = features.semantic
-    text_ids = encode_text(text, device, language=language,
+    text_ids = encode_text(text, device, text_tokenizer, language=language,
                            ipa_backend=ipa_backend)
     if language not in model.dit.lang_to_id:
         raise ValueError(f"Unknown X-Voice language code {language!r}; expected one of {model.dit.languages}.")
