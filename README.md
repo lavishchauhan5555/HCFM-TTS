@@ -87,6 +87,9 @@ file consumed by training with `hcfm-train --calibration`.
 - [Stage 1 multilingual fine-tuning guide](docs/guides/stage-one-multilingual-finetuning.md):
   prepare a multilingual dataset, freeze transferred X-Voice weights, and
   understand the current multi-GPU/DDP limitation.
+- [Kaggle Stage 1 notebook](docs/guides/kaggle_stage_one_finetuning.ipynb):
+  Kaggle-compatible setup, data validation, calibration, and single-GPU
+  fine-tuning cells.
 
 Calibration needs audio and the Mimi checkpoint. Text phonemization/language normalization and duration prediction are deliberately exposed as replaceable frontends: the starter pipeline uses byte-level UTF-8 IDs and a target duration estimated from reference speech rate. Replace these with X-Voice's IPA tokenizer and rate predictor for production multilingual use.
 
