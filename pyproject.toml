@@ -1,0 +1,36 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hcfm-tts"
+version = "0.1.0"
+description = "Hierarchical codec flow matching TTS built around Mimi and the X-Voice DiT"
+requires-python = ">=3.10"
+dependencies = [
+  "torch>=2.2",
+  "torchaudio>=2.2",
+  "moshi>=0.2.5",
+  "huggingface_hub>=0.25",
+  "safetensors>=0.4",
+  "pyyaml>=6.0",
+  "einops>=0.7",
+  "librosa>=0.10",
+  "x-transformers>=1.31.14",
+]
+
+[project.optional-dependencies]
+train = ["accelerate>=1.0", "tensorboard>=2.17"]
+phonemizer = ["phonemizer>=3.3"]
+
+[project.scripts]
+hcfm-calibrate = "hcfm_tts.cli:calibrate_main"
+hcfm-train = "hcfm_tts.cli:train_main"
+hcfm-infer = "hcfm_tts.cli:infer_main"
+hcfm-prepare = "hcfm_tts.cli:prepare_main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools]
+py-modules = []

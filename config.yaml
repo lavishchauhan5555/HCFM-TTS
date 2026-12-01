@@ -1,0 +1,48 @@
+seed: 1337
+sample_rate: 24000
+codec:
+  hf_repo: kyutai/moshika-pytorch-bf16
+  num_codebooks: 8
+model:
+  dim: 1024
+  depth: 22
+  heads: 16
+  ff_mult: 2
+  text_dim: 512
+  text_vocab: 512
+  semantic_vocab: 2048
+  languages: [bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, id, it, ja, ko, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, th, vi, zh]
+  dropout: 0.1
+  xvoice_hf_repo: XRXRX/X-Voice
+  xvoice_hf_file: XVoice_Base_Stage1/model_600000.safetensors
+flow:
+  prompt_noise_std: 0.02
+  remask_start: 0.2
+  remask_end: 0.7
+  remask_rate: 0.15
+  remask_confidence_threshold: 0.35
+  semantic_schedule: cosine
+  tier_onsets: [0.0, 0.25, 0.5]
+  tier_windows: [0.45, 0.45, 0.5]
+  jacobian_probes: 16
+  whitening_epsilon: 1.0e-5
+  jacobian_batch_size: 4
+inference:
+  steps: 8
+  text_cfg: 2.0
+  audio_cfg: 2.0
+train:
+  ipa_backend: phonemizer
+  batch_size: 2
+  num_workers: 0
+  learning_rate: 0.000075
+  warmup_steps: 2000
+  gradient_accumulation_steps: 1
+  mixed_precision: bf16
+  freeze_pretrained: false
+  betas: [0.9, 0.999]
+  adam_epsilon: 1.0e-8
+  weight_decay: 0.01
+  grad_clip: 1.0
+  log_every: 50
+  save_every: 1000

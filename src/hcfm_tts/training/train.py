@@ -1,0 +1,305 @@
+from __future__ import annotations
+
+import math
+import random
+from pathlib import Path
+
+import torch
+import torch.nn.functional as F
+from torch.utils.data import DataLoader
+
+from ..data.dataset import ManifestDataset, collate_cached_features
+from ..data.text import encode_text_batch
+from ..models.hcfm_dit import HCFMDiT
+from ..models.pretrained import load_xvoice_dit_weights
+from .._training_utils import set_parameters_trainable
+from .calibration import LatentCalibration, metric_at_time
+from .flow import make_tier_path, sample_logit_normal, semantic_loss_weight, weighted_flow_loss
+
+
+def _seed_everything(seed: int) -> None:
+    random.seed(seed)
+    torch.manual_seed(seed)
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(seed)
+
+
+def _optimizer_groups(model: torch.nn.Module, weight_decay: float):
+    decay, no_decay = [], []
+    for name, parameter in model.named_parameters():
+        if not parameter.requires_grad:
+            continue
+        (decay if parameter.ndim >= 2 and not name.endswith("bias") else no_decay).append(parameter)
+    return [
+        {"params": decay, "weight_decay": weight_decay},
+        {"params": no_decay, "weight_decay": 0.0},
+    ]
+
+
+def _lr_multiplier(step: int, warmup_steps: int, total_steps: int) -> float:
+    if warmup_steps and step < warmup_steps:
+        return max(1e-8, (step + 1) / warmup_steps)
+    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
+    return max(0.0, 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress))))
+
+
+def _next_batch(loader, iterator):
+    try:
+        return next(iterator), iterator
+    except StopIteration:
+        iterator = iter(loader)
+        return next(iterator), iterator
+
+
+def _checkpoint_state(model, optimizer, scheduler, scaler, step, config, calibration,
+                      pretrained_source, pretrained_parameter_keys, freeze_pretrained):
+    return {
+        "model": model.state_dict(),
+        "optimizer": optimizer.state_dict(),
+        "scheduler": scheduler.state_dict(),
+        "scaler": scaler.state_dict() if scaler is not None else None,
+        "step": step,
+        "config": config,
+        "pretrained_backbone": pretrained_source,
+        "pretrained_parameter_keys": list(pretrained_parameter_keys),
+        "freeze_pretrained": freeze_pretrained,
+        "calibration": {key: getattr(calibration, key).detach().cpu() for key in
+                        ("mean", "whitening", "dewhitening", "jacobian_weight", "covariance")},
+        "python_rng_state": random.getstate(),
+        "torch_rng_state": torch.get_rng_state(),
+        "cuda_rng_state": torch.cuda.get_rng_state_all() if torch.cuda.is_available() else None,
+    }
+
+
+def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
+          output: str, steps: int, device: str = "cuda", resume: str | None = None,
+          init_from: str | None = None) -> None:
+    """Train HCFM with X-Voice DiT initialization and the joint HD-CFM objective."""
+    _seed_everything(int(config.get("seed", 1337)))
+    device = torch.device(device)
+    model_cfg, flow_cfg, train_cfg = config["model"], config["flow"], config["train"]
+    freeze_pretrained = bool(train_cfg.get("freeze_pretrained", False))
+    if resume and init_from:
+        raise ValueError("Use either resume or init_from, not both.")
+
+    model = HCFMDiT(
+        latent_dim=int(config["codec"].get("latent_dim", 512)),
+        dim=model_cfg["dim"], depth=model_cfg["depth"], heads=model_cfg["heads"],
+        ff_mult=model_cfg["ff_mult"], text_vocab=model_cfg["text_vocab"],
+        semantic_vocab=model_cfg["semantic_vocab"], dropout=model_cfg["dropout"],
+        languages=model_cfg.get("languages"),
+    ).to(device)
+
+    calibration_state = torch.load(calibration_path, map_location=device, weights_only=False)
+    calibration = LatentCalibration(**calibration_state)
+    dataset = ManifestDataset(manifest, cache_dir)
+    if not len(dataset):
+        raise ValueError("Training manifest is empty.")
+    loader = DataLoader(
+        dataset,
+        batch_size=int(train_cfg.get("batch_size", 1)),
+        shuffle=True,
+        num_workers=int(train_cfg.get("num_workers", 0)),
+        collate_fn=collate_cached_features,
+        pin_memory=device.type == "cuda",
+        drop_last=False,
+    )
+    loader_iterator = iter(loader)
+
+    start_step = 0
+    pretrained_source = None
+    pretrained_parameter_keys: tuple[str, ...] = ()
+    resume_state = None
+    if resume:
+        state = torch.load(resume, map_location=device, weights_only=False)
+        if bool(state.get("freeze_pretrained", False)) != freeze_pretrained:
+            raise ValueError(
+                "The freeze_pretrained setting differs from the resume checkpoint. "
+                "Use init_from to start a new fine-tuning stage with a fresh optimizer."
+            )
+        model.load_state_dict(state["model"])
+        start_step = int(state["step"])
+        pretrained_source = state.get("pretrained_backbone")
+        pretrained_parameter_keys = tuple(state.get("pretrained_parameter_keys", ()))
+        resume_state = state
+    elif init_from:
+        state = torch.load(init_from, map_location=device, weights_only=False)
+        if "model" not in state:
+            raise ValueError("init_from must point to an HCFM training checkpoint.")
+        model.load_state_dict(state["model"])
+        pretrained_source = state.get("pretrained_backbone")
+        pretrained_parameter_keys = tuple(state.get("pretrained_parameter_keys", ()))
+    else:
+        report = load_xvoice_dit_weights(
+            model.dit,
+            model_cfg["xvoice_hf_repo"],
+            model_cfg["xvoice_hf_file"],
+            revision=model_cfg.get("xvoice_hf_revision", "main"),
+        )
+        if report.loaded == 0:
+            raise RuntimeError("No X-Voice DiT tensors matched. Check checkpoint revision and backbone configuration.")
+        pretrained_source = report.source
+        pretrained_parameter_keys = report.loaded_parameter_keys
+        print(f"Loaded {report.loaded} X-Voice DiT tensors; skipped {report.skipped} incompatible tensors from {report.source}.")
+
+    frozen_count = 0
+    if freeze_pretrained:
+        frozen_count = set_parameters_trainable(
+            model.dit,
+            pretrained_parameter_keys,
+            trainable=False,
+        )
+        print(
+            f"Froze {frozen_count} transferred X-Voice parameters; "
+            "new adapters and HCFM heads remain trainable."
+        )
+
+    if start_step >= steps:
+        raise ValueError(f"Resume checkpoint is already at step {start_step}; requested total steps is {steps}.")
+
+    optimizer = torch.optim.AdamW(
+        _optimizer_groups(model, float(train_cfg.get("weight_decay", 0.01))),
+        lr=float(train_cfg["learning_rate"]),
+        betas=tuple(train_cfg.get("betas", [0.9, 0.999])),
+        eps=float(train_cfg.get("adam_epsilon", 1e-8)),
+    )
+    warmup_steps = int(train_cfg.get("warmup_steps", 2000))
+    scheduler = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda step: _lr_multiplier(step, warmup_steps, steps)
+    )
+
+    precision = str(train_cfg.get("mixed_precision", "bf16")).lower()
+    amp_enabled = device.type == "cuda" and precision in {"bf16", "fp16"}
+    amp_dtype = torch.bfloat16 if precision == "bf16" else torch.float16
+    scaler = torch.cuda.amp.GradScaler(enabled=amp_enabled and amp_dtype == torch.float16)
+
+    if resume_state is not None:
+        optimizer.load_state_dict(resume_state["optimizer"])
+        scheduler.load_state_dict(resume_state["scheduler"])
+        if resume_state.get("scaler") and scaler.is_enabled():
+            scaler.load_state_dict(resume_state["scaler"])
+        if "python_rng_state" in resume_state:
+            random.setstate(resume_state["python_rng_state"])
+            torch.set_rng_state(resume_state["torch_rng_state"].cpu())
+            if torch.cuda.is_available() and resume_state.get("cuda_rng_state"):
+                torch.cuda.set_rng_state_all(resume_state["cuda_rng_state"])
+
+    accumulation = max(1, int(train_cfg.get("gradient_accumulation_steps", 1)))
+    output_path = Path(output)
+    output_path.mkdir(parents=True, exist_ok=True)
+    model.train()
+    if freeze_pretrained:
+        model.dit.transformer_blocks.eval()
+    optimizer.zero_grad(set_to_none=True)
+    log_flow = log_semantic = 0.0
+
+    for step in range(start_step + 1, steps + 1):
+        for micro_step in range(accumulation):
+            cpu_batch, loader_iterator = _next_batch(loader, loader_iterator)
+            semantic = cpu_batch["semantic"].to(device, non_blocking=True)
+            valid_mask = cpu_batch["valid"].to(device, non_blocking=True)
+            tiers = tuple(tier.to(device, non_blocking=True) for tier in cpu_batch["tiers"])
+            batch_size, sequence_length = semantic.shape
+            lengths = valid_mask.sum(dim=1).tolist()
+
+            ref_lengths = []
+            for length in lengths:
+                if length < 2:
+                    ref_lengths.append(0)
+                else:
+                    ref_lengths.append(random.randint(max(1, length // 10), max(1, length // 3)))
+            positions = torch.arange(sequence_length, device=device)[None, :]
+            ref_lengths_tensor = torch.tensor(ref_lengths, device=device)[:, None]
+            target_mask = valid_mask & (positions >= ref_lengths_tensor)
+
+            # Mimi codebook 0 is the discrete semantic stream; codebooks 1-7 are acoustic.
+            combined_acoustic = tiers[1] + tiers[2]
+            # Split an affine ZCA transform by applying the same shared mean offset to
+            # each tier; tier2 + tier3 is then exactly calibration.whiten(combined).
+            whitened_mean = calibration.mean @ calibration.whitening
+            tier2_whitened = tiers[1] @ calibration.whitening - 0.5 * whitened_mean
+            tier3_whitened = tiers[2] @ calibration.whitening - 0.5 * whitened_mean
+            acoustic_tiers = (tier2_whitened, tier3_whitened)
+            time = sample_logit_normal(batch_size, device)
+            noisy, target_velocity = make_tier_path(
+                acoustic_tiers, time, flow_cfg["tier_onsets"][1:], flow_cfg["tier_windows"][1:]
+            )
+
+            prompt = torch.zeros_like(noisy)
+            clean_acoustic = acoustic_tiers[0] + acoustic_tiers[1]
+            for batch_index, ref_length in enumerate(ref_lengths):
+                if ref_length:
+                    reference = clean_acoustic[batch_index, :ref_length]
+                    jitter = torch.randn_like(reference) * float(flow_cfg["prompt_noise_std"])
+                    prompt[batch_index, :ref_length] = reference + jitter
+            # Reference frames are provided only through the explicit prompt channel.
+            noisy = noisy.masked_fill((valid_mask & (positions < ref_lengths_tensor))[..., None], 0.0)
+
+            kappa = 0.5 * (1.0 - torch.cos(torch.pi * time))
+            masked = (torch.rand_like(semantic.float()) < (1.0 - kappa[:, None])) & target_mask
+            semantic_input = semantic.masked_fill(masked, model_cfg["semantic_vocab"])
+            texts = encode_text_batch(
+                cpu_batch["texts"], device, cpu_batch["languages"],
+                ipa_backend=train_cfg.get("ipa_backend", "grapheme"),
+            )
+
+            drop = random.random()
+            drop_text = drop < 0.1
+            drop_audio = drop < 0.2  # first 10% drop both; next 10% drop prompt audio only
+            if drop_audio:
+                for batch_index, ref_length in enumerate(ref_lengths):
+                    semantic_input[batch_index, :ref_length] = model_cfg["semantic_vocab"]
+
+            try:
+                language_ids = torch.tensor(
+                    [model.dit.lang_to_id[language] for language in cpu_batch["languages"]],
+                    dtype=torch.long, device=device,
+                )
+            except KeyError as exc:
+                raise ValueError(f"Unsupported X-Voice language code {exc.args[0]!r}.") from exc
+
+            with torch.autocast(device_type=device.type, dtype=amp_dtype, enabled=amp_enabled):
+                logits, velocity = model(
+                    noisy, prompt, texts, time, semantic_tokens=semantic_input,
+                    language_ids=language_ids, mask=valid_mask,
+                    drop_audio_cond=drop_audio, drop_text=drop_text, drop_lang=drop_text,
+                )
+
+            metric = metric_at_time(calibration.jacobian_weight, time)
+            flow_loss = weighted_flow_loss(velocity.float(), target_velocity.float(), metric, target_mask)
+
+            # PDF objective: gamma(t)=kappa_dot(t)/(1-kappa(t)) weights masked semantic CE.
+            ce = F.cross_entropy(logits.float().transpose(1, 2), semantic, reduction="none")
+            semantic_weight = semantic_loss_weight(time)
+            semantic_loss = (ce * masked * semantic_weight[:, None]).sum() / masked.sum().clamp_min(1)
+            loss = (flow_loss + semantic_loss) / accumulation
+
+            if scaler.is_enabled():
+                scaler.scale(loss).backward()
+            else:
+                loss.backward()
+            log_flow += float(flow_loss.detach()) / accumulation
+            log_semantic += float(semantic_loss.detach()) / accumulation
+
+        if scaler.is_enabled():
+            scaler.unscale_(optimizer)
+        torch.nn.utils.clip_grad_norm_(model.parameters(), float(train_cfg.get("grad_clip", 1.0)))
+        if scaler.is_enabled():
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            optimizer.step()
+        scheduler.step()
+        optimizer.zero_grad(set_to_none=True)
+
+        if step % int(train_cfg.get("log_every", 50)) == 0:
+            total = log_flow + log_semantic
+            print(f"step={step} loss={total:.4f} flow={log_flow:.4f} semantic={log_semantic:.4f} "
+                  f"lr={scheduler.get_last_lr()[0]:.3e}")
+            log_flow = log_semantic = 0.0
+        if step % int(train_cfg.get("save_every", 1000)) == 0 or step == steps:
+            state = _checkpoint_state(model, optimizer, scheduler, scaler, step, config, calibration,
+                                      pretrained_source, pretrained_parameter_keys,
+                                      freeze_pretrained)
+            torch.save(state, output_path / f"step_{step}.pt")
+            torch.save(state, output_path / "latest.pt")
