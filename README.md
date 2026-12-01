@@ -2,7 +2,7 @@
 
 Research implementation scaffold for the architecture in the supplied monograph. It uses the official Moshi Mimi codec and adapts the X-Voice DiT implementation/checkpoint to Mimi latents. The first deliverable is a training and inference pipeline; trained HCFM weights are still required before meaningful speech generation.
 
-The upstream X-Voice DiT implementation and its supporting modules are copied into `src/x_voice/` unchanged. HCFM-specific model code and the rest of the pipeline are organized under `src/hcfm_tts/`:
+The upstream X-Voice DiT implementation and its supporting modules are vendored under `src/x_voice/` (with trailing-whitespace-only normalization). HCFM-specific model code and the rest of the pipeline are organized under `src/hcfm_tts/`:
 
 ```text
 src/
@@ -79,6 +79,14 @@ python scripts/calibrate_hcfm.py --manifest data/train.csv --output artifacts/ca
 The output directory contains `calibration.pt`, `mean.pt`, `covariance.pt`,
 `jacobian_weight.pt`, and `calibration_metadata.json`. `calibration.pt` is the
 file consumed by training with `hcfm-train --calibration`.
+
+## Practical guides
+
+- [Pre-run calibration guide](docs/guides/pre-run-calibration.md): fit reusable
+  ZCA mean/covariance and decoder-Jacobian channel weights.
+- [Stage 1 multilingual fine-tuning guide](docs/guides/stage-one-multilingual-finetuning.md):
+  prepare a multilingual dataset, freeze transferred X-Voice weights, and
+  understand the current multi-GPU/DDP limitation.
 
 Calibration needs audio and the Mimi checkpoint. Text phonemization/language normalization and duration prediction are deliberately exposed as replaceable frontends: the starter pipeline uses byte-level UTF-8 IDs and a target duration estimated from reference speech rate. Replace these with X-Voice's IPA tokenizer and rate predictor for production multilingual use.
 

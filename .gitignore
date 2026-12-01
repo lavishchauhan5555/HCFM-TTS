@@ -1,15 +1,16 @@
 __pycache__/
 *.py[cod]
 .pytest_cache/
+*.egg-info/
 .venv/
 venv/
 .env
 .env.*
 !.env.example
 
-data/
-artifacts/
-checkpoints/
+/data/
+/artifacts/
+/checkpoints/
 *.pt
 *.pth
 *.ckpt
