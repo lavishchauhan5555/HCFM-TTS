@@ -89,9 +89,9 @@ file consumed by training with `hcfm-train --calibration`.
   ZCA mean/covariance and decoder-Jacobian channel weights.
 - [Stage 1 multilingual fine-tuning guide](docs/guides/stage-one-multilingual-finetuning.md):
   prepare a multilingual dataset, freeze transferred X-Voice weights, and
-  understand the current multi-GPU/DDP limitation.
+  run single-node distributed training with `torchrun`.
 - [Kaggle Stage 1 notebook](docs/guides/kaggle_stage_one_finetuning.ipynb):
-  Kaggle-compatible setup, data validation, calibration, and single-GPU
+  Kaggle-compatible setup, data validation, calibration, and single-node DDP
   fine-tuning cells.
 - [Kaggle calibration notebook](docs/guides/kaggle_pre_run_calibration.ipynb):
   computes and validates offline calibration vectors and matrices.

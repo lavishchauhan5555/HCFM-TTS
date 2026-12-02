@@ -55,7 +55,9 @@ examples; it does not perform language-stratified sampling automatically.
 ## Run calibration
 
 Run from the project root in the configured Python environment. The project
-recommends Linux/WSL2 for the Moshi/Mimi CUDA stack.
+recommends Linux/WSL2 for the Moshi/Mimi CUDA stack. Calibration currently
+runs as one process on one selected device; it is not distributed across GPUs.
+Run it once, then use the saved `calibration.pt` in single-GPU or DDP training.
 
 ```powershell
 python scripts/calibrate_hcfm.py `

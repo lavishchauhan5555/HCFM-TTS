@@ -17,6 +17,7 @@ from .data.text import XVoiceTextTokenizer, validate_checkpoint_text_vocab
 from .inference.synthesize import synthesize
 from .models.hcfm_dit import HCFMDiT
 from .training.train import train
+from .training.distributed import destroy_distributed, initialize_distributed
 
 
 def _config(path):
@@ -121,17 +122,24 @@ def train_main():
     cfg = _config(args.config)
     if args.freeze_pretrained is not None:
         cfg["train"]["freeze_pretrained"] = args.freeze_pretrained
-    train(
-        cfg,
-        args.manifest,
-        args.cache,
-        args.calibration,
-        args.output,
-        args.steps,
-        device=args.device,
-        resume=args.resume,
-        init_from=args.init_from,
-    )
+    distributed = initialize_distributed(args.device)
+    try:
+        train(
+            cfg,
+            args.manifest,
+            args.cache,
+            args.calibration,
+            args.output,
+            args.steps,
+            device=str(distributed.device),
+            resume=args.resume,
+            init_from=args.init_from,
+            rank=distributed.rank,
+            world_size=distributed.world_size,
+            local_rank=distributed.local_rank,
+        )
+    finally:
+        destroy_distributed(distributed)
 
 
 def infer_main():

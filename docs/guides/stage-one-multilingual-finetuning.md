@@ -1,22 +1,24 @@
 # Stage 1 multilingual fine-tuning guide
 
 This guide covers preparing a multilingual manifest, initializing Stage 1
-from X-Voice, freezing the transferred backbone tensors, and the current
-multi-GPU status.
+from X-Voice, freezing the transferred backbone tensors, and launching
+single-node multi-GPU DistributedDataParallel (DDP) training.
 
-## Important: distributed training is not implemented yet
+## Distributed training support
 
-The current `hcfm-train` loop is single-process. It does not initialize a
-`torch.distributed` process group, wrap the model in DDP, use a
-`DistributedSampler`, or restrict checkpoint/log writes to rank 0.
-`accelerate` being an optional dependency does not enable distributed training
-in this code.
+The trainer supports single-node DDP when launched with `torchrun`. Each rank
+uses its local CUDA device, the training manifest is sharded with
+`DistributedSampler`, gradients are synchronized, loss denominators are
+normalized across ranks, and only rank 0 writes checkpoints and logs. All
+ranks must see the same manifest, feature cache, calibration file, config,
+pretrained assets, and output directory.
 
-**Do not launch this trainer with `torchrun`, `accelerate launch`, or multiple
-independent processes sharing an output directory.** Each process would train
-its own model and could overwrite the same checkpoints; gradients would not be
-synchronized. The supported Stage 1 command below uses one GPU. The later
-section lists the work required before a multi-GPU DDP launch command is safe.
+Feature preparation (`hcfm-prepare`) and offline calibration
+(`scripts/calibrate_hcfm.py`) remain single-process commands; they do not
+become distributed just because training uses multiple GPUs. Run them once
+before the DDP training launch. The examples target one Linux host with
+CUDA/NCCL. Use `--init-from` rather than `--resume` when changing the number
+of training processes.
 
 ## Stage 1 behavior
 
@@ -99,9 +101,8 @@ python scripts/calibrate_hcfm.py `
 ```
 
 The feature cache and calibration output are local artifacts, not source
-files. They must be accessible to the training process. For a future
-multi-node setup, place them on storage visible to every node and make them
-read-only during training.
+files. They must be accessible to every training rank on the single host.
+Treat them as read-only while training.
 
 ## Run Stage 1 on one GPU
 
@@ -119,14 +120,38 @@ hcfm-train `
 
 Batch size, gradient accumulation, optimizer settings, logging, and checkpoint
 frequency come from `config.yaml`; they are not CLI overrides. The default
-`batch_size` is 2 and `gradient_accumulation_steps` is 1. Reduce per-GPU batch
-size if memory is insufficient, and use accumulation to increase the effective
-batch while staying on one GPU.
+`batch_size` is 2 and `gradient_accumulation_steps` is 1. On one GPU the
+effective batch is `batch_size × gradient_accumulation_steps`.
 
-The trainer writes `step_<n>.pt` and `latest.pt` under the output directory at
-the configured save interval. Checkpoints contain model/optimizer/scheduler
-state, scaler and RNG state, calibration, pretrained source/key metadata, and
-the freeze setting.
+## Run Stage 1 on multiple GPUs
+
+Launch one process per GPU from the project environment. Set `N_GPUS` to the
+number of GPUs to use:
+
+```bash
+N_GPUS=2
+torchrun --standalone --nnodes=1 --nproc_per_node="$N_GPUS" \
+  "$(command -v hcfm-train)" \
+  --manifest data/train.csv \
+  --cache data/cache \
+  --calibration artifacts/calibration/calibration.pt \
+  --output artifacts/stage1-ddp \
+  --steps 50000 \
+  --freeze-pretrained \
+  --config config.yaml \
+  --device cuda
+```
+
+`--device cuda` is resolved to each process's `LOCAL_RANK`. Batch size in
+`config.yaml` is **per GPU**. The effective batch is
+`batch_size × N_GPUS × gradient_accumulation_steps`; account for this when
+comparing runs or tuning the learning rate. DDP synchronizes gradients after
+the final microbatch in each accumulation step.
+
+Rank 0 writes `step_<n>.pt` and `latest.pt` under the shared output directory
+at the configured save interval. Checkpoints contain model/optimizer/scheduler
+state, scaler, per-rank RNG and sampler positions, calibration, pretrained
+source/key metadata, and the freeze setting.
 
 To continue this same Stage 1 run, preserve the freeze mode and use `--resume`:
 
@@ -144,9 +169,11 @@ hcfm-train `
 ```
 
 `--steps` is the desired total step number, not the number of additional
-steps. To begin Stage 2 later, use `--init-from` with the Stage 1 checkpoint
-and `--unfreeze-pretrained`; Stage 2 intentionally starts a fresh optimizer
-and scheduler.
+steps. For DDP `--resume`, relaunch with the same process count and training
+configuration so each rank can restore its RNG and sampler position. To change
+the GPU count or begin Stage 2, use `--init-from` with the saved checkpoint;
+this loads model weights but intentionally starts a fresh optimizer and
+scheduler.
 
 ## Checks before a long run
 
@@ -163,29 +190,16 @@ and scheduler.
   independent reference recording. `speaker_id` is not yet a conditioning
   input; do not interpret this scaffold as a validated multi-speaker setup.
 
-## Requirements before enabling multi-GPU DDP
+## Operational limits and validation
 
-These are implementation requirements, not commands supported by the current
-trainer:
-
-1. Initialize a process group, select `LOCAL_RANK`'s CUDA device, and make all
-   ranks agree on configuration, calibration, and checkpoint state.
-2. Apply pretrained loading and the Stage 1 freeze policy consistently, then
-   wrap the trainable model in `DistributedDataParallel`.
-3. Replace ordinary shuffle with `DistributedSampler`; call `set_epoch()` for
-   each epoch/iterator cycle so ranks receive coordinated, changing samples.
-4. Ensure every rank executes the same optimizer-step count, gradient
-   accumulation, and failure/exit path. Seed ranks and data workers
-   deterministically without making every rank consume identical batches.
-5. Restrict logs and checkpoint writes to rank 0; save the underlying model
-   state correctly and preserve optimizer, scheduler, scaler, and per-rank RNG
-   state for resume.
-6. Reduce logged losses across ranks and verify the effective global batch:
-   `per_rank_batch × world_size × gradient_accumulation_steps`.
-7. Test a one-GPU run against a two-GPU run for synchronized parameters,
-   distinct data shards, no checkpoint races, and successful resume before
-   using multi-node training.
-
-Until those checks pass in code, use the single-GPU command above. Gradient
-accumulation increases effective batch size but does not provide multi-GPU
-throughput.
+- The documented launch is single-node `torchrun` with CUDA/NCCL. Multi-node
+  execution and `accelerate launch` are not tested or documented.
+- `--resume` requires the same world size and training configuration. Use
+  `--init-from` to continue model weights with a different process count;
+  optimizer and scheduler state restart.
+- The sampler pads shards when the number of manifest rows is not divisible
+  by the world size, so a few examples may repeat in an epoch.
+- Feature preparation and calibration still run once, on one selected device.
+- Run a short two-GPU smoke job first. Confirm both GPUs are active, logs show
+  synchronized training, only rank 0 writes checkpoints, and resume succeeds
+  before a long run.
