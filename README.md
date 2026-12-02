@@ -82,6 +82,9 @@ file consumed by training with `hcfm-train --calibration`.
 
 ## Practical guides
 
+- [Kaggle LJSpeech dataset setup notebook](docs/guides/kaggle_ljspeech_dataset_setup.ipynb):
+  download LJSpeech, split and validate manifests, then hand off to HCFM
+  feature preparation, calibration, and training.
 - [Pre-run calibration guide](docs/guides/pre-run-calibration.md): fit reusable
   ZCA mean/covariance and decoder-Jacobian channel weights.
 - [Stage 1 multilingual fine-tuning guide](docs/guides/stage-one-multilingual-finetuning.md):
