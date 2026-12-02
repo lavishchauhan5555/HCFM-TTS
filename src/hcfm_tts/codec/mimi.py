@@ -4,7 +4,16 @@ from dataclasses import dataclass
 
 import torch
 from huggingface_hub import hf_hub_download
-from moshi.models import loaders
+
+try:
+    from moshi.models import loaders
+except ModuleNotFoundError as exc:
+    if exc.name != "moshi":
+        raise
+    raise RuntimeError(
+        "Moshi is required for the Mimi codec. Install it in this Python environment "
+        "with `python -m pip install 'moshi>=0.2.5'` or run the Kaggle Moshi setup cell."
+    ) from exc
 
 
 @dataclass
