@@ -12,7 +12,7 @@ except ModuleNotFoundError as exc:
         raise
     raise RuntimeError(
         "Moshi is required for the Mimi codec. Install it in this Python environment "
-        "with `python -m pip install 'moshi>=0.2.5'` or run the Kaggle Moshi setup cell."
+        "with `python -m pip install 'moshi>=0.2.5'`."
     ) from exc
 
 

@@ -82,19 +82,11 @@ file consumed by training with `hcfm-train --calibration`.
 
 ## Practical guides
 
-- [Kaggle LJSpeech dataset setup notebook](docs/guides/kaggle_ljspeech_dataset_setup.ipynb):
-  download LJSpeech, split and validate manifests, then hand off to HCFM
-  feature preparation, calibration, and training.
 - [Pre-run calibration guide](docs/guides/pre-run-calibration.md): fit reusable
   ZCA mean/covariance and decoder-Jacobian channel weights.
 - [Stage 1 multilingual fine-tuning guide](docs/guides/stage-one-multilingual-finetuning.md):
   prepare a multilingual dataset, freeze transferred X-Voice weights, and
   run single-node distributed training with `torchrun`.
-- [Kaggle Stage 1 notebook](docs/guides/kaggle_stage_one_finetuning.ipynb):
-  Kaggle-compatible setup, data validation, calibration, and single-node DDP
-  fine-tuning cells.
-- [Kaggle calibration notebook](docs/guides/kaggle_pre_run_calibration.ipynb):
-  computes and validates offline calibration vectors and matrices.
 
 Calibration needs audio and the Mimi checkpoint. Training and inference load the X-Voice `ipa_v6` vocabulary from the same repository and pinned revision as the pretrained DiT. Text is normalized, optionally phonemized by eSpeak, split using `ipa_v6` token boundaries, then mapped to vocabulary IDs; out-of-vocabulary tokens emit a warning and use character fallback, with `<pad>` as the final fallback. Vocabulary IDs remain zero-based, and batch padding uses `-1` as expected by the DiT. The `grapheme` frontend setting skips phonemization but still uses the X-Voice vocabulary. Duration prediction remains a simple character-rate estimate, and the language-specific Chinese, Thai, Japanese, and Korean frontends from upstream X-Voice are not included.
 

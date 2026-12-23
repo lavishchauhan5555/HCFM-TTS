@@ -12,11 +12,13 @@ model:
   text_vocab: 512 # Overridden from the X-Voice vocabulary file at runtime.
   semantic_vocab: 2048
   languages: [bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, id, it, ja, ko, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, th, vi, zh]
+  xvoice_hf_languages: [bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, id, it, ja, ko, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, th, vi, zh] # Frozen source ID order; append new codes only to languages.
   dropout: 0.1
   xvoice_hf_repo: XRXRX/X-Voice
   xvoice_hf_file: XVoice_Base_Stage1/model_600000.safetensors
   xvoice_hf_vocab_file: XVoice_Base_Stage1/vocab.txt
   xvoice_hf_revision: 7f24fe778ddf7a47e25d87e5d5153599c1d4d5c2
+  vocab_path: null # Optional local UTF-8, newline-delimited token vocabulary.
 flow:
   prompt_noise_std: 0.02
   remask_start: 0.2
@@ -42,6 +44,10 @@ train:
   gradient_accumulation_steps: 1
   mixed_precision: bf16
   freeze_pretrained: false
+  unfreeze_first_last_blocks: false
+  unfreeze_first_n_blocks: 0
+  unfreeze_last_n_blocks: 0
+  unfreeze_text_embedding: false
   betas: [0.9, 0.999]
   adam_epsilon: 1.0e-8
   weight_decay: 0.01

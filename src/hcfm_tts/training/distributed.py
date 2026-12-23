@@ -32,6 +32,10 @@ def initialize_distributed(requested_device: str) -> DistributedContext:
         if device.type == "cuda":
             if not torch.cuda.is_available():
                 raise RuntimeError("CUDA was requested but is unavailable.")
+            # torch.cuda.set_device() needs an explicit index; the CLI default
+            # `cuda` is a valid torch.device for tensor placement but not here.
+            if device.index is None:
+                device = torch.device("cuda", 0)
             torch.cuda.set_device(device)
         return DistributedContext(device, 0, 1, 0)
 

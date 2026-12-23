@@ -13,6 +13,9 @@ def prepare_dataset(dataset: ManifestDataset, codec: MimiCodec, output: str | Pa
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     for index in range(len(dataset)):
+        output_path = output / f"{index:09d}.pt"
+        if output_path.is_file():
+            continue
         item = dataset[index]
         if "codes" in item:
             continue
@@ -24,4 +27,5 @@ def prepare_dataset(dataset: ManifestDataset, codec: MimiCodec, output: str | Pa
             "tiers": tuple(t.cpu() for t in features.tiers),
             "latent": features.latent.cpu(),
             "samples": int(item["samples"]),
-        }, output / f"{index:09d}.pt")
+        }, output_path.with_suffix(output_path.suffix + ".tmp"))
+        output_path.with_suffix(output_path.suffix + ".tmp").replace(output_path)

@@ -27,11 +27,65 @@ and transfers only tensors whose names and shapes match the HCFM DiT. With
 `--freeze-pretrained`, it freezes the transferred parameter tensors only.
 Newly initialized adapters and HCFM prediction heads remain trainable. The
 transformer blocks are also put in evaluation mode while this freeze setting
-is active.
+is active. For partial fine-tuning, set `train.unfreeze_first_n_blocks` and
+`train.unfreeze_last_n_blocks`; these count transformer blocks at the two ends
+of the backbone. The default X-Voice backbone has 22 blocks. The older
+`unfreeze_first_last_blocks` setting remains supported as an alias for one
+trainable block at each end.
 
 The initial load report prints how many tensors were transferred and skipped.
 Training stops if no tensors match. Use the same model dimensions as the
 upstream checkpoint when maximum transfer is required.
+
+## Use a local text vocabulary
+
+Set `model.vocab_path` to a UTF-8 file with one unique `ipa_v6` token per line.
+The file must include `<pad>` and must not contain blank lines. Token IDs are
+the zero-based line positions. Set `train.ipa_backend` to match the frontend
+used to create the vocabulary. A local vocabulary remaps pretrained X-Voice
+embedding rows by token string; newly added token rows keep their initialized
+values and the text embedding remains trainable. The reserved filler embedding
+row is preserved separately from vocabulary token rows.
+
+`model.languages` is the ordered target language-ID list. Keep the original
+X-Voice order in `model.xvoice_hf_languages`, then append new codes to
+`model.languages`. The loader maps pretrained language embedding rows by code;
+new language rows remain initialized and trainable. Language order must stay
+fixed when resuming or running inference. New language IDs do not add
+pronunciation rules to eSpeak. Each language needs a supported phonemizer voice
+or precomputed IPA text marked with `[IPA]`.
+
+The first fine-tuning run can extend the vocabulary and language list while
+loading from X-Voice. A later stage can extend either list again with
+`--init-from <previous-stage-checkpoint>`; the saved checkpoint records token
+strings and language codes so rows can be remapped safely. Use `--resume` only
+with the exact vocabulary and ordered language list used by that run. Inference
+also requires the checkpoint's exact vocabulary and language order.
+
+Example config for adding Bodo while keeping the upstream source language IDs:
+
+```yaml
+model:
+  vocab_path: data/ipa_vocab.txt
+  xvoice_hf_languages: [bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, id, it, ja, ko, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, th, vi, zh]
+  languages: [bg, cs, da, de, el, en, es, et, fi, fr, hr, hu, id, it, ja, ko, lt, lv, mt, nl, pl, pt, ro, ru, sk, sl, sv, th, vi, zh, brx]
+```
+
+Keep `xvoice_hf_languages` equal to the ordered language list from the base
+X-Voice checkpoint. Append new codes to `languages`; do not append them to the
+source list.
+
+## Slurm HPC jobs
+
+The scripts under `scripts/hpc/` submit a feature-cache/calibration job first,
+then a dependent training job. Edit paths, Slurm resource requests, language
+IDs, calibration sample count, and freeze depth in `scripts/hpc/submit_slurm.sh`.
+Set `CALIBRATION_UTTERANCES=0` to use the full manifest. Set
+`UNFREEZE_FIRST_N_BLOCKS` and `UNFREEZE_LAST_N_BLOCKS` to choose trainable
+boundary blocks; all other transferred backbone parameters remain frozen when
+`FREEZE_PRETRAINED=1`. The training job uses single-node DDP, with one process
+per requested GPU. The environment must have this project installed and the
+manifest, cache, checkpoint, and output paths must be visible on shared storage.
 
 ## Build and audit the multilingual manifest
 

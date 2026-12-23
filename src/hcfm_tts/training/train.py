@@ -18,7 +18,7 @@ from ..data.text import (
     validate_checkpoint_text_vocab,
 )
 from ..models.hcfm_dit import HCFMDiT
-from ..models.pretrained import load_xvoice_dit_weights
+from ..models.pretrained import load_hcfm_checkpoint_weights, load_xvoice_dit_weights
 from .._training_utils import set_parameters_trainable
 from .calibration import LatentCalibration, metric_at_time
 from .distributed import all_reduce_mean, distributed_mean_loss
@@ -31,6 +31,25 @@ def _seed_everything(seed: int, rank: int = 0) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def _unfrozen_block_indices(train_cfg: dict, block_count: int) -> tuple[int, ...]:
+    """Return explicitly trainable boundary blocks for a frozen backbone."""
+    first = int(train_cfg.get("unfreeze_first_n_blocks", 0))
+    last = int(train_cfg.get("unfreeze_last_n_blocks", 0))
+    if first < 0 or last < 0:
+        raise ValueError("unfreeze_first_n_blocks and unfreeze_last_n_blocks must be non-negative.")
+    if bool(train_cfg.get("unfreeze_first_last_blocks", False)) and first == 0 and last == 0:
+        first = last = 1
+    if first + last > block_count:
+        raise ValueError(
+            f"Requested {first} first and {last} last trainable blocks, "
+            f"but the backbone has only {block_count}."
+        )
+    indices = set(range(first))
+    if last:
+        indices.update(range(block_count - last, block_count))
+    return tuple(sorted(indices))
 
 
 def _optimizer_groups(model: torch.nn.Module, weight_decay: float):
@@ -132,18 +151,40 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
     if resume and init_from:
         raise ValueError("Use either resume or init_from, not both.")
 
-    text_tokenizer = XVoiceTextTokenizer.from_huggingface(
-        model_cfg["xvoice_hf_repo"],
-        model_cfg.get("xvoice_hf_vocab_file", "XVoice_Base_Stage1/vocab.txt"),
-        revision=model_cfg.get("xvoice_hf_revision", "main"),
+    custom_vocab = model_cfg.get("vocab_path") is not None
+    text_tokenizer = XVoiceTextTokenizer.from_config(model_cfg)
+    target_languages = list(model_cfg.get("languages") or [])
+    if len(set(target_languages)) != len(target_languages):
+        raise ValueError("model.languages must contain unique language codes in stable ID order.")
+    model_cfg["languages"] = target_languages or None
+    source_tokenizer = None
+    if custom_vocab:
+        source_tokenizer = XVoiceTextTokenizer.from_huggingface(
+            model_cfg["xvoice_hf_repo"],
+            model_cfg.get("xvoice_hf_vocab_file", "XVoice_Base_Stage1/vocab.txt"),
+            revision=model_cfg.get("xvoice_hf_revision", "main"),
+        )
+    remap_text_embedding = (
+        source_tokenizer is not None
+        and source_tokenizer.token_to_id != text_tokenizer.token_to_id
     )
     model_cfg["text_vocab"] = text_tokenizer.vocab_size
     model_cfg["xvoice_hf_vocab_sha256"] = text_tokenizer.vocab_sha256
-    if rank == 0:
-        print(
-            f"Loaded X-Voice ipa_v6 vocabulary: {text_tokenizer.vocab_size} tokens "
-            f"from {model_cfg.get('xvoice_hf_vocab_file', 'XVoice_Base_Stage1/vocab.txt')}."
+    model_cfg["xvoice_hf_vocab_tokens"] = list(text_tokenizer.token_to_id)
+    source_languages = list(model_cfg.get("xvoice_hf_languages") or [])
+    if target_languages and not source_languages:
+        raise ValueError(
+            "Set model.xvoice_hf_languages to the language order used by the configured "
+            "X-Voice checkpoint before extending model.languages."
         )
+    if len(set(source_languages)) != len(source_languages):
+        raise ValueError("model.xvoice_hf_languages must contain unique language codes.")
+    if rank == 0:
+        vocab_source = model_cfg["vocab_path"] if custom_vocab else (
+            f"{model_cfg.get('xvoice_hf_repo')}:"
+            f"{model_cfg.get('xvoice_hf_vocab_file', 'XVoice_Base_Stage1/vocab.txt')}"
+        )
+        print(f"Loaded text vocabulary: {text_tokenizer.vocab_size} tokens from {vocab_source}.")
 
     model = HCFMDiT(
         latent_dim=int(config["codec"].get("latent_dim", 512)),
@@ -188,11 +229,33 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
     rng_state_to_restore = None
     if resume:
         state = torch.load(resume, map_location=device, weights_only=False)
-        validate_checkpoint_text_vocab(state, text_tokenizer)
+        validate_checkpoint_text_vocab(state, text_tokenizer, target_languages)
         if bool(state.get("freeze_pretrained", False)) != freeze_pretrained:
             raise ValueError(
                 "The freeze_pretrained setting differs from the resume checkpoint. "
                 "Use init_from to start a new fine-tuning stage with a fresh optimizer."
+            )
+        checkpoint_config = state.get("config")
+        checkpoint_train_cfg = (
+            checkpoint_config.get("train", {})
+            if isinstance(checkpoint_config, dict) else {}
+        )
+        changed_freeze_options = [
+            option for option in (
+                "unfreeze_first_last_blocks",
+                "unfreeze_text_embedding",
+            )
+            if bool(checkpoint_train_cfg.get(option, False))
+            != bool(train_cfg.get(option, False))
+        ]
+        changed_freeze_options.extend(
+            option for option in ("unfreeze_first_n_blocks", "unfreeze_last_n_blocks")
+            if int(checkpoint_train_cfg.get(option, 0)) != int(train_cfg.get(option, 0))
+        )
+        if changed_freeze_options:
+            raise ValueError(
+                f"Resume freeze options differ from the checkpoint: {changed_freeze_options}. "
+                "Use init_from to start with a fresh optimizer."
             )
         model.load_state_dict(state["model"])
         start_step = int(state["step"])
@@ -201,22 +264,42 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
         resume_state = state
     elif init_from:
         state = torch.load(init_from, map_location=device, weights_only=False)
-        validate_checkpoint_text_vocab(state, text_tokenizer)
         if "model" not in state:
             raise ValueError("init_from must point to an HCFM training checkpoint.")
-        model.load_state_dict(state["model"])
+        remapped_keys = load_hcfm_checkpoint_weights(
+            model, state, text_tokenizer.token_to_id, target_languages,
+            target_vocab_sha256=text_tokenizer.vocab_sha256,
+        )
         pretrained_source = state.get("pretrained_backbone")
-        pretrained_parameter_keys = tuple(state.get("pretrained_parameter_keys", ()))
+        remapped_dit_keys = {key.removeprefix("dit.") for key in remapped_keys}
+        pretrained_parameter_keys = tuple(
+            key for key in state.get("pretrained_parameter_keys", ())
+            if key not in remapped_dit_keys
+        )
     else:
         report = load_xvoice_dit_weights(
             model.dit,
             model_cfg["xvoice_hf_repo"],
             model_cfg["xvoice_hf_file"],
             revision=model_cfg.get("xvoice_hf_revision", "main"),
+            vocab_mapping=(
+                (source_tokenizer.token_to_id, text_tokenizer.token_to_id)
+                if remap_text_embedding and source_tokenizer is not None else None
+            ),
+            partially_loaded_keys=(
+                ("text_embed.text_embed.weight",) if remap_text_embedding else ()
+            ),
+            language_mapping=(source_languages, target_languages)
+            if source_languages and target_languages and source_languages != target_languages
+            else None,
         )
         if report.loaded == 0:
             raise RuntimeError("No X-Voice DiT tensors matched. Check checkpoint revision and backbone configuration.")
-        if "text_embed.text_embed.weight" not in report.loaded_parameter_keys:
+        if remap_text_embedding and "text_embed.text_embed.weight" not in report.remapped_parameter_keys:
+            raise RuntimeError(
+                "The X-Voice text embedding could not be remapped to the custom vocabulary."
+            )
+        if not remap_text_embedding and "text_embed.text_embed.weight" not in report.loaded_parameter_keys:
             raise RuntimeError(
                 "The X-Voice text embedding did not load. Check that the selected vocab file "
                 "and DiT checkpoint come from the same X-Voice revision."
@@ -224,21 +307,43 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
         pretrained_source = report.source
         pretrained_parameter_keys = report.loaded_parameter_keys
         if rank == 0:
+            if remap_text_embedding and source_tokenizer is not None:
+                shared_tokens = (
+                    source_tokenizer.token_to_id.keys()
+                    & text_tokenizer.token_to_id.keys()
+                )
+                new_tokens = len(text_tokenizer.token_to_id) - len(shared_tokens)
+                embedding_note = (
+                    f" Reused pretrained embeddings for {len(shared_tokens)} shared tokens; "
+                    f"{new_tokens} new token rows are randomly initialized. The remapped "
+                    "text embedding remains trainable."
+                )
+            else:
+                embedding_note = " The pretrained text embedding was loaded."
             print(
-                f"Loaded {report.loaded} X-Voice DiT tensors, including the text embedding; "
-                f"skipped {report.skipped} incompatible tensors from {report.source}."
+                f"Loaded {report.loaded} X-Voice DiT tensors; skipped {report.skipped} "
+                f"tensors from {report.source}.{embedding_note}"
             )
 
     frozen_count = 0
+    unfreeze_blocks = _unfrozen_block_indices(
+        train_cfg, len(model.dit.transformer_blocks)
+    )
     if freeze_pretrained:
+        trainable_prefixes = [f"transformer_blocks.{index}." for index in unfreeze_blocks]
+        if bool(train_cfg.get("unfreeze_text_embedding", False)):
+            trainable_prefixes.append("text_embed.text_embed.weight")
         frozen_count = set_parameters_trainable(
             model.dit,
             pretrained_parameter_keys,
             trainable=False,
+            trainable_prefixes=trainable_prefixes,
         )
         if rank == 0:
+            trainable_count = len(pretrained_parameter_keys) - frozen_count
             print(
-                f"Froze {frozen_count} transferred X-Voice parameters; "
+                f"Froze {frozen_count} transferred X-Voice parameters and left "
+                f"{trainable_count} transferred parameters trainable by configuration; "
                 "new adapters and HCFM heads remain trainable."
             )
 
@@ -309,6 +414,8 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
     base_model = model.module if isinstance(model, DistributedDataParallel) else model
     if freeze_pretrained:
         base_model.dit.transformer_blocks.eval()
+        for block_index in unfreeze_blocks:
+            base_model.dit.transformer_blocks[block_index].train()
     optimizer.zero_grad(set_to_none=True)
     log_flow = log_semantic = 0.0
 

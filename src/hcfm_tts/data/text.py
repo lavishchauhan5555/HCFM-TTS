@@ -216,6 +216,21 @@ class XVoiceTextTokenizer:
         )
         return cls.from_file(path)
 
+    @classmethod
+    def from_config(cls, model_config: Mapping[str, object]) -> "XVoiceTextTokenizer":
+        vocab_path = model_config.get("vocab_path")
+        if vocab_path is not None:
+            if not isinstance(vocab_path, (str, Path)) or not str(vocab_path).strip():
+                raise ValueError("model.vocab_path must be a non-empty local vocabulary path.")
+            return cls.from_file(vocab_path)
+
+        repo_id = model_config.get("xvoice_hf_repo")
+        filename = model_config.get("xvoice_hf_vocab_file", "XVoice_Base_Stage1/vocab.txt")
+        revision = model_config.get("xvoice_hf_revision", "main")
+        if not isinstance(repo_id, str) or not isinstance(filename, str) or not isinstance(revision, str):
+            raise ValueError("X-Voice vocabulary repo, filename, and revision must be strings.")
+        return cls.from_huggingface(repo_id, filename, revision)
+
     def encode(
         self,
         text: str,
@@ -254,6 +269,7 @@ class XVoiceTextTokenizer:
 def validate_checkpoint_text_vocab(
     state: Mapping[str, object],
     tokenizer: XVoiceTextTokenizer,
+    languages: list[str] | tuple[str, ...] | None = None,
 ) -> None:
     config = state.get("config")
     model_config = config.get("model", {}) if isinstance(config, Mapping) else {}
@@ -262,10 +278,16 @@ def validate_checkpoint_text_vocab(
     if model_config.get("xvoice_hf_vocab_sha256") != tokenizer.vocab_sha256:
         raise ValueError(
             "The checkpoint was trained with a different or legacy text tokenizer. "
-            "Use the same X-Voice vocab revision, or start a fresh run from X-Voice weights."
+            "Use the exact same configured vocabulary file and IPA frontend, "
+            "or start a fresh run from X-Voice weights."
         )
     if model_config.get("text_vocab") != tokenizer.vocab_size:
         raise ValueError("Checkpoint text vocabulary size does not match the loaded X-Voice vocab.")
+    if languages is not None and list(model_config.get("languages") or []) != list(languages):
+        raise ValueError(
+            "Checkpoint language IDs do not match model.languages. Keep the same language "
+            "order used for training, or initialize a new stage with --init-from."
+        )
 
 
 def encode_text(

@@ -35,6 +35,21 @@ def test_encode_text_uses_xvoice_vocab_and_ipa_v6_token_boundaries(tmp_path):
     assert len(tokenizer.vocab_sha256) == 64
 
 
+def test_from_config_loads_local_vocabulary(tmp_path):
+    vocab_path = tmp_path / "custom_vocab.txt"
+    vocab_path.write_text("<pad>\na\nb\n", encoding="utf-8")
+
+    tokenizer = XVoiceTextTokenizer.from_config({"vocab_path": str(vocab_path)})
+
+    assert tokenizer.vocab_size == 3
+    assert tokenizer.token_to_id == {"<pad>": 0, "a": 1, "b": 2}
+
+
+def test_from_config_rejects_empty_local_vocabulary_path():
+    with pytest.raises(ValueError, match="non-empty local vocabulary path"):
+        XVoiceTextTokenizer.from_config({"vocab_path": ""})
+
+
 def test_encode_text_batch_uses_negative_padding_and_warns_for_oov(tmp_path, caplog):
     tokenizer = _tokenizer(tmp_path)
 

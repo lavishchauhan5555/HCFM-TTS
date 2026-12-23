@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import sys
 from pathlib import Path
 
 import torch
@@ -157,13 +158,9 @@ def infer_main():
     cfg = _config(args.config)
     device = torch.device(args.device)
     model_cfg = dict(cfg["model"])
-    text_tokenizer = XVoiceTextTokenizer.from_huggingface(
-        model_cfg["xvoice_hf_repo"],
-        model_cfg.get("xvoice_hf_vocab_file", "XVoice_Base_Stage1/vocab.txt"),
-        revision=model_cfg.get("xvoice_hf_revision", "main"),
-    )
+    text_tokenizer = XVoiceTextTokenizer.from_config(model_cfg)
     checkpoint = torch.load(args.checkpoint, map_location=device, weights_only=False)
-    validate_checkpoint_text_vocab(checkpoint, text_tokenizer)
+    validate_checkpoint_text_vocab(checkpoint, text_tokenizer, model_cfg.get("languages"))
     model_cfg["text_vocab"] = text_tokenizer.vocab_size
     model = HCFMDiT(512, model_cfg["dim"], model_cfg["depth"], model_cfg["heads"], model_cfg["ff_mult"],
                     model_cfg["text_vocab"], model_cfg["semantic_vocab"], model_cfg["dropout"],
@@ -184,3 +181,20 @@ def infer_main():
                      language=args.language, ipa_backend=cfg["train"].get("ipa_backend", "grapheme"),
                      text_tokenizer=text_tokenizer)
     torchaudio.save(args.output, wav[0].cpu(), 24000)
+
+
+def module_main():
+    parser = argparse.ArgumentParser(prog="python -m hcfm_tts.cli")
+    parser.add_argument("command", choices=("prepare", "calibrate", "train", "infer"))
+    args, remaining = parser.parse_known_args()
+    sys.argv = [sys.argv[0], *remaining]
+    {
+        "prepare": prepare_main,
+        "calibrate": calibrate_main,
+        "train": train_main,
+        "infer": infer_main,
+    }[args.command]()
+
+
+if __name__ == "__main__":
+    module_main()
