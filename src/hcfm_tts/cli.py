@@ -47,8 +47,13 @@ def calibrate_main():
     parser.add_argument("--max-utterances", type=int, help="Optional cap; by default use the full calibration manifest.")
     parser.add_argument("--jacobian-utterances", type=int, default=64)
     parser.add_argument("--jacobian-frames", type=int, default=32)
+    parser.add_argument("--probes", type=int, help="Hutchinson probes for decoder-Jacobian sensitivity.")
     args = parser.parse_args()
     cfg = _config(args.config)
+    if args.probes is not None:
+        if args.probes <= 0:
+            parser.error("--probes must be positive")
+        cfg["flow"]["jacobian_probes"] = args.probes
     dataset = ManifestDataset(args.manifest)
     codec = MimiCodec(cfg["codec"]["hf_repo"], args.device, cfg["codec"]["num_codebooks"])
     accumulator = ZCAAccumulator(args.device, codec.latent_dim)

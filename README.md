@@ -82,11 +82,15 @@ file consumed by training with `hcfm-train --calibration`.
 
 ## Practical guides
 
+- [HPC smoke test guide](docs/guides/hpc-smoke-test.md): download LibriSpeech
+  to HPC scratch and run the full Slurm pipeline.
 - [Pre-run calibration guide](docs/guides/pre-run-calibration.md): fit reusable
   ZCA mean/covariance and decoder-Jacobian channel weights.
 - [Stage 1 multilingual fine-tuning guide](docs/guides/stage-one-multilingual-finetuning.md):
   prepare a multilingual dataset, freeze transferred X-Voice weights, and
   run single-node distributed training with `torchrun`.
+- [Colab calibration and training guide](docs/guides/colab-calibration-training.md):
+  use the repository's calibration and training notebooks in Google Colab.
 
 Calibration needs audio and the Mimi checkpoint. Training and inference load the X-Voice `ipa_v6` vocabulary from the same repository and pinned revision as the pretrained DiT. Text is normalized, optionally phonemized by eSpeak, split using `ipa_v6` token boundaries, then mapped to vocabulary IDs; out-of-vocabulary tokens emit a warning and use character fallback, with `<pad>` as the final fallback. Vocabulary IDs remain zero-based, and batch padding uses `-1` as expected by the DiT. The `grapheme` frontend setting skips phonemization but still uses the X-Voice vocabulary. Duration prediction remains a simple character-rate estimate, and the language-specific Chinese, Thai, Japanese, and Korean frontends from upstream X-Voice are not included.
 

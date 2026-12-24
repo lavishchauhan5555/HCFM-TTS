@@ -19,6 +19,7 @@ from ..data.text import (
 )
 from ..models.hcfm_dit import HCFMDiT
 from ..models.pretrained import load_hcfm_checkpoint_weights, load_xvoice_dit_weights
+from .lora import add_dit_lora
 from .._training_utils import set_parameters_trainable
 from .calibration import LatentCalibration, metric_at_time
 from .distributed import all_reduce_mean, distributed_mean_loss
@@ -194,6 +195,20 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
         languages=model_cfg.get("languages"),
     ).to(device)
 
+    lora_enabled = bool(train_cfg.get("lora_enabled", False))
+    lora_layer_count = 0
+    if lora_enabled:
+        lora_layer_count = add_dit_lora(
+            model.dit,
+            rank=int(train_cfg.get("lora_rank", 8)),
+            alpha=float(train_cfg.get("lora_alpha", 16.0)),
+        )
+        if rank == 0:
+            print(
+                f"Enabled DiT LoRA on {lora_layer_count} Linear layers "
+                f"(rank={train_cfg.get('lora_rank', 8)}, alpha={train_cfg.get('lora_alpha', 16.0)})."
+            )
+
     calibration_state = torch.load(calibration_path, map_location=device, weights_only=False)
     calibration = LatentCalibration(**calibration_state)
     dataset = ManifestDataset(manifest, cache_dir)
@@ -235,6 +250,12 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
                 "The freeze_pretrained setting differs from the resume checkpoint. "
                 "Use init_from to start a new fine-tuning stage with a fresh optimizer."
             )
+        old_train_cfg = state.get("config", {}).get("train", {})
+        if bool(old_train_cfg.get("lora_enabled", False)) != lora_enabled:
+            raise ValueError("The LoRA setting differs from the resume checkpoint. Use --init-from for a new run.")
+        for option, default in (("lora_rank", 8), ("lora_alpha", 16.0)):
+            if old_train_cfg.get(option, default) != train_cfg.get(option, default):
+                raise ValueError(f"{option} differs from the resume checkpoint. Use --init-from for a new run.")
         checkpoint_config = state.get("config")
         checkpoint_train_cfg = (
             checkpoint_config.get("train", {})

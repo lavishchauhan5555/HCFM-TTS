@@ -1,6 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ -n "${RUN_ENV_FILE:-}" ]]; then
+  [[ -f "$RUN_ENV_FILE" ]] || { echo "Run environment file not found: $RUN_ENV_FILE" >&2; exit 1; }
+  # shellcheck source=/dev/null
+  source "$RUN_ENV_FILE"
+fi
+
 : "${PROJECT_ROOT:?Set PROJECT_ROOT in submit_slurm.sh}"
 : "${PYTHON:?Set PYTHON in submit_slurm.sh}"
 : "${MANIFEST:?Set MANIFEST in submit_slurm.sh}"

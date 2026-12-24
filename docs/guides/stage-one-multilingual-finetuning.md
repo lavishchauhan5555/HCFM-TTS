@@ -77,15 +77,50 @@ source list.
 
 ## Slurm HPC jobs
 
-The scripts under `scripts/hpc/` submit a feature-cache/calibration job first,
-then a dependent training job. Edit paths, Slurm resource requests, language
-IDs, calibration sample count, and freeze depth in `scripts/hpc/submit_slurm.sh`.
+The scripts under `scripts/hpc/` submit three dependent jobs: calibration,
+feature-cache preparation, then training. Edit `PROJECT_ROOT`, `PYTHON`, `MANIFEST`, and
+`RUN_ROOT` near the top of `scripts/hpc/submit_slurm.sh` for your cluster. The
+repo can live in your home directory; put audio and run artifacts on storage
+visible to all allocated nodes. `MANIFEST` points to the CSV made after you
+download and unpack your Hugging Face dataset. This project expects a CSV with
+`audio,text,language` columns; it does not infer audio/text pairs from a Hub
+dataset repository automatically.
+
+Calibration needs the training manifest and its raw audio files, plus the Mimi
+checkpoint named by `codec.hf_repo` in the config. The calibration job creates
+`$RUN_ROOT/calibration/calibration.pt` itself. The next job builds
+`$RUN_ROOT/cache`; after it succeeds, Slurm starts training automatically.
+No calibration file or text vocabulary is needed beforehand. Training uses
+the generated calibration and cache. Leave `VOCAB_PATH` empty to load the pinned X-Voice vocabulary from
+Hugging Face automatically; set it only when using your own compatible
+`ipa_v6` vocabulary, and ensure that path is visible on the compute node.
+`RUN_CONFIG` is generated inside `RUN_ROOT` from `BASE_CONFIG`, with the
+language, vocabulary, frontend, and LoRA overrides applied.
+
+The HPC script enables LoRA on Linear layers inside all DiT transformer blocks
+with rank 8 and alpha 16. `FREEZE_PRETRAINED=0` keeps every pretrained
+parameter trainable alongside the LoRA adapters, so this configuration does
+full backbone fine-tuning plus LoRA. Change `LORA_RANK`/`LORA_ALPHA` to tune
+adapter capacity. LoRA weights are saved in the normal checkpoints and resume
+requires the same LoRA settings.
+
+Edit Slurm resource requests, language IDs, calibration sample count, and
+freeze depth in `scripts/hpc/submit_slurm.sh`. For a bounded smoke run, set
+`SMOKE_TEST=1` and point `MANIFEST` at a subset containing about one hour of
+audio. Smoke mode caps calibration at eight utterances, uses two Jacobian
+examples with eight frames and two probes, trains for ten steps with one GPU,
+and sets job limits of 8 minutes for calibration, 12 for cache preparation,
+and 10 for training. The Slurm limits stop jobs that exceed those windows;
+actual completion within 30 minutes depends on cluster startup, model download,
+GPU speed, and audio decode performance. Use `SMOKE_TEST=0` for a real run.
+
 Set `CALIBRATION_UTTERANCES=0` to use the full manifest. Set
 `UNFREEZE_FIRST_N_BLOCKS` and `UNFREEZE_LAST_N_BLOCKS` to choose trainable
-boundary blocks; all other transferred backbone parameters remain frozen when
-`FREEZE_PRETRAINED=1`. The training job uses single-node DDP, with one process
-per requested GPU. The environment must have this project installed and the
-manifest, cache, checkpoint, and output paths must be visible on shared storage.
+boundary blocks when `FREEZE_PRETRAINED=1`; the submitted config currently sets
+`FREEZE_PRETRAINED=0`, so all transferred parameters train. The training job
+uses single-node DDP, with one process per requested GPU. The environment must
+have this project installed and the manifest, cache, checkpoint, and output
+paths must be visible on shared storage.
 
 ## Build and audit the multilingual manifest
 
