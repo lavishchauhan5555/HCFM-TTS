@@ -25,6 +25,15 @@ mkdir -p "$RUN_DIR" "$CHECKPOINTS"
 "$PYTHON" -m pip install -q datasets soundfile
 "$PYTHON" -m pip install -q -e .
 
+# Editable installation may resolve a newer torchaudio than Kaggle's existing
+# CUDA PyTorch. Reinstall the torchaudio wheel matching the installed torch.
+TORCH_VERSION="$("$PYTHON" -c 'import torch; print(torch.__version__.split("+", 1)[0])')"
+TORCH_INDEX="$("$PYTHON" -c 'import torch; cuda=torch.version.cuda; print("https://download.pytorch.org/whl/" + ("cu" + cuda.replace(".", "") if cuda else "cpu"))')"
+echo "Matching torchaudio $TORCH_VERSION to $("$PYTHON" -c 'import torch; print(torch.__version__)') from $TORCH_INDEX"
+"$PYTHON" -m pip install -q --force-reinstall --no-deps \
+  --index-url "$TORCH_INDEX" "torchaudio==$TORCH_VERSION"
+"$PYTHON" -c 'import torch, torchaudio; print("Torch/Torchaudio:", torch.__version__, torchaudio.__version__); assert torch.__version__.split("+", 1)[0] == torchaudio.__version__.split("+", 1)[0], "Torch and torchaudio versions do not match"'
+
 if [[ ! -s "$MANIFEST" || ! -s "$DATA_DIR/SOURCE.txt" ]]; then
   "$PYTHON" data/prepare_english_dataset.py \
     --output "$DATA_DIR" \
