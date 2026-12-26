@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
+import soundfile as sf
 import torch
 import torchaudio
 from torch.utils.data import Dataset
@@ -33,7 +34,13 @@ class ManifestDataset(Dataset):
                 item["text"] = row["text"]
                 item["language"] = row.get("language", "en") or "en"
                 return item
-        waveform, sample_rate = torchaudio.load(self.audio_path(index))
+        # Decode WAV/FLAC with SoundFile instead of torchaudio.load. Recent
+        # torchaudio releases delegate loading to TorchCodec, whose native
+        # libraries may not match Kaggle's CUDA/Python environment.
+        samples, sample_rate = sf.read(
+            self.audio_path(index), dtype="float32", always_2d=True
+        )
+        waveform = torch.from_numpy(samples.T.copy())
         if waveform.shape[0] > 1:
             waveform = waveform.mean(0, keepdim=True)
         if sample_rate != 24000:
