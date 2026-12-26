@@ -1,4 +1,4 @@
-﻿#!/usr/bin/env bash
+#!/usr/bin/env bash
 set -euo pipefail
 
 # Expand the project vocabulary from transcript characters in the six Kaggle
@@ -67,7 +67,7 @@ for path in raw_files:
     selected.append((language, path))
     found_languages.add(language)
 
-required_languages = {language_filter} if language_filter else set(language_to_folder.values())
+required_languages = {language_filter} if language_filter else set(folder_to_language_id.values())
 missing_languages = required_languages - found_languages
 if missing_languages:
     raise SystemExit(f"Missing language raw.arrow folders: {sorted(missing_languages)}")
