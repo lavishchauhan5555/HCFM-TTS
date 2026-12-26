@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import math
+import json
 import random
+import time
 from contextlib import nullcontext
 from pathlib import Path
 
@@ -21,6 +23,7 @@ from ..models.hcfm_dit import HCFMDiT
 from ..models.pretrained import load_hcfm_checkpoint_weights, load_xvoice_dit_weights
 from .lora import add_dit_lora
 from .._training_utils import set_parameters_trainable
+from .batching import FrameBudgetBatchSampler
 from .calibration import LatentCalibration, metric_at_time
 from .distributed import all_reduce_mean, distributed_mean_loss
 from .flow import make_tier_path, sample_logit_normal, semantic_loss_weight
@@ -214,24 +217,68 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
     dataset = ManifestDataset(manifest, cache_dir)
     if not len(dataset):
         raise ValueError("Training manifest is empty.")
-    sampler = DistributedSampler(
-        dataset,
-        num_replicas=world_size,
-        rank=rank,
-        shuffle=True,
-        seed=int(config.get("seed", 1337)),
-        drop_last=False,
-    )
-    loader = DataLoader(
-        dataset,
-        batch_size=int(train_cfg.get("batch_size", 1)),
-        shuffle=False,
-        sampler=sampler,
-        num_workers=int(train_cfg.get("num_workers", 0)),
-        collate_fn=collate_cached_features,
-        pin_memory=device.type == "cuda",
-        drop_last=False,
-    )
+    worker_count = int(train_cfg.get("num_workers", 0))
+    loader_options = {
+        "num_workers": worker_count,
+        "collate_fn": collate_cached_features,
+        "pin_memory": device.type == "cuda",
+    }
+    if worker_count > 0:
+        loader_options["persistent_workers"] = bool(
+            train_cfg.get("persistent_workers", True)
+        )
+        loader_options["prefetch_factor"] = max(
+            1, int(train_cfg.get("prefetch_factor", 2))
+        )
+    frame_budget = int(train_cfg.get("batch_size_frames", 0))
+    if frame_budget:
+        cache_path = Path(cache_dir) if cache_dir is not None else None
+        lengths_path = cache_path / "sequence_lengths.json" if cache_path is not None else None
+        if lengths_path is None or not lengths_path.is_file():
+            raise FileNotFoundError(
+                "Frame-budget batching needs cache/sequence_lengths.json. "
+                "Run hcfm-prepare with this version before training."
+            )
+        sequence_lengths = json.loads(lengths_path.read_text(encoding="utf-8"))
+        if len(sequence_lengths) != len(dataset):
+            raise ValueError(
+                f"Cache length index has {len(sequence_lengths)} entries for {len(dataset)} manifest rows."
+            )
+        sampler = FrameBudgetBatchSampler(
+            sequence_lengths,
+            frame_budget,
+            int(train_cfg.get("max_samples", 32)),
+            num_replicas=world_size,
+            rank=rank,
+            seed=int(config.get("seed", 1337)),
+        )
+        loader = DataLoader(
+            dataset,
+            batch_sampler=sampler,
+            **loader_options,
+        )
+        if rank == 0:
+            print(
+                f"Frame-budget batching: {frame_budget} Mimi frames/GPU, "
+                f"max {train_cfg.get('max_samples', 32)} samples/GPU."
+            )
+    else:
+        sampler = DistributedSampler(
+            dataset,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            seed=int(config.get("seed", 1337)),
+            drop_last=False,
+        )
+        loader = DataLoader(
+            dataset,
+            batch_size=int(train_cfg.get("batch_size", 1)),
+            shuffle=False,
+            sampler=sampler,
+            drop_last=False,
+            **loader_options,
+        )
     sampler_epoch = 0
     if sampler is not None:
         sampler.set_epoch(sampler_epoch)
@@ -253,6 +300,11 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
         old_train_cfg = state.get("config", {}).get("train", {})
         if bool(old_train_cfg.get("lora_enabled", False)) != lora_enabled:
             raise ValueError("The LoRA setting differs from the resume checkpoint. Use --init-from for a new run.")
+        for option, default in (("batch_size_frames", 0), ("max_samples", 32)):
+            if int(old_train_cfg.get(option, default)) != int(train_cfg.get(option, default)):
+                raise ValueError(
+                    f"{option} differs from the resume checkpoint. Use --init-from for a new run."
+                )
         for option, default in (("lora_rank", 8), ("lora_alpha", 16.0)):
             if old_train_cfg.get(option, default) != train_cfg.get(option, default):
                 raise ValueError(f"{option} differs from the resume checkpoint. Use --init-from for a new run.")
@@ -439,8 +491,12 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
             base_model.dit.transformer_blocks[block_index].train()
     optimizer.zero_grad(set_to_none=True)
     log_flow = log_semantic = 0.0
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
 
     for step in range(start_step + 1, steps + 1):
+        step_started = time.perf_counter()
+        step_frames = 0
         for micro_step in range(accumulation):
             previous_sampler_epoch = sampler_epoch
             cpu_batch, loader_iterator, sampler_epoch = _next_batch(
@@ -454,6 +510,7 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
             tiers = tuple(tier.to(device, non_blocking=True) for tier in cpu_batch["tiers"])
             batch_size, sequence_length = semantic.shape
             lengths = valid_mask.sum(dim=1).tolist()
+            step_frames += sum(int(length) for length in lengths)
 
             ref_lengths = []
             for length in lengths:
@@ -565,8 +622,17 @@ def train(config: dict, manifest: str, cache_dir: str, calibration_path: str,
             )
             if rank == 0:
                 total = float(logged.sum())
+                step_seconds = time.perf_counter() - step_started
+                peak_memory = (
+                    torch.cuda.max_memory_allocated(device) / (1024 ** 3)
+                    if device.type == "cuda" else 0.0
+                )
                 print(f"step={step} loss={total:.4f} flow={logged[0]:.4f} semantic={logged[1]:.4f} "
-                      f"lr={scheduler.get_last_lr()[0]:.3e}")
+                      f"lr={scheduler.get_last_lr()[0]:.3e} step_s={step_seconds:.2f} "
+                      f"mimi_frames_per_s={step_frames / max(step_seconds, 1e-6):.1f} "
+                      f"peak_gpu_gib={peak_memory:.1f}")
+            if device.type == "cuda":
+                torch.cuda.reset_peak_memory_stats(device)
             log_flow = log_semantic = 0.0
         if step % int(train_cfg.get("save_every", 1000)) == 0 or step == steps:
             rng_states = _collect_rng_states(device, world_size)

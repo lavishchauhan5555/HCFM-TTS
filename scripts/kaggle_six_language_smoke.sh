@@ -291,6 +291,8 @@ train = config["train"]
 train["ipa_backend"] = "grapheme"
 train["mixed_precision"] = "fp16"
 train["batch_size"] = 1
+train.pop("batch_size_frames", None)
+train.pop("max_samples", None)
 train["freeze_pretrained"] = True
 train["warmup_steps"] = 2
 train["log_every"] = 1

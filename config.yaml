@@ -36,9 +36,14 @@ inference:
   text_cfg: 2.0
   audio_cfg: 2.0
 train:
-  ipa_backend: phonemizer
-  batch_size: 2
-  num_workers: 0
+  ipa_backend: grapheme
+  # Per-GPU cap: 38,400 padded Mimi frames, additionally capped at 64 clips.
+  batch_size: 64
+  batch_size_frames: 38400
+  max_samples: 64
+  num_workers: 8
+  persistent_workers: true
+  prefetch_factor: 2
   learning_rate: 0.000075
   warmup_steps: 2000
   gradient_accumulation_steps: 1
