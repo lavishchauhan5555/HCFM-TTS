@@ -2,7 +2,7 @@
 set -euo pipefail
 
 # Select about one hour from each of the six Kaggle datasets, extend a COPY of
-# the project vocabulary from their transcript characters, validate character
+# the project vocabulary from their transcript characters, validate grapheme
 # coverage and probe IPA conversion, then run a short HCFM training smoke test.
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PYTHON="${PYTHON:-python}"
@@ -21,9 +21,21 @@ TRAIN_STEPS="${TRAIN_STEPS:-20}"
 cd "$PROJECT_ROOT"
 mkdir -p "$BUNDLE" "$CHECKPOINTS"
 
+# phonemizer is a Python dependency; its eSpeak NG shared library is a system
+# dependency and cannot be installed by pip. Kaggle images are Debian based.
+if ! command -v espeak-ng >/dev/null 2>&1; then
+  if ! command -v apt-get >/dev/null 2>&1; then
+    echo "eSpeak NG is missing and apt-get is unavailable; install eSpeak NG before continuing." >&2
+    exit 1
+  fi
+  apt-get update -qq
+  apt-get install -y -qq espeak-ng libespeak-ng1
+fi
+command -v espeak-ng >/dev/null 2>&1 || { echo "eSpeak NG installation failed." >&2; exit 1; }
+
 # Keep Kaggle's CUDA Torch build and repair Torchaudio to the matching wheel.
 "$PYTHON" -m pip install -q datasets soundfile
-"$PYTHON" -m pip install -q -e .
+"$PYTHON" -m pip install -q -e '.[train]'
 TORCH_VERSION="$("$PYTHON" -c 'import torch; print(torch.__version__.split("+", 1)[0])')"
 TORCH_INDEX="$("$PYTHON" -c 'import torch; cuda=torch.version.cuda; print("https://download.pytorch.org/whl/" + ("cu" + cuda.replace(".", "") if cuda else "cpu"))')"
 "$PYTHON" -m pip install -q --force-reinstall --no-deps \
@@ -194,13 +206,26 @@ ipa_validation: dict[str, dict[str, object]] = {}
 try:
     sys.path.insert(0, str(project_root / "src"))
     from hcfm_tts.data.text import phonemize_text, tokenize_ipa_v6
+    from phonemizer.backend import EspeakBackend
+    supported_ipa_languages = EspeakBackend.supported_languages()
 except Exception as exc:
     for code in required_languages:
-        ipa_validation[code] = {"status": "unavailable", "reason": f"Tokenizer import failed: {exc}"}
+        ipa_validation[code] = {"status": "unavailable", "reason": f"IPA backend initialization failed: {exc}"}
 else:
     vocab_tokens = set(base_tokens) | set(new_characters)
     for code in sorted(required_languages):
         sample_results = []
+        if code not in supported_ipa_languages:
+            ipa_validation[code] = {
+                "status": "not_verified",
+                "samples_checked": 0,
+                "results": [{
+                    "status": "unsupported_language",
+                    "reason": f"Installed eSpeak NG has no voice for language code {code!r}.",
+                    "available_voice_count": len(supported_ipa_languages),
+                }],
+            }
+            continue
         for sample in ipa_probe_texts[code]:
             try:
                 ipa = phonemize_text(sample, language=code, ipa_backend="phonemizer")
@@ -226,7 +251,7 @@ else:
         }
 
 report = {
-    "training_frontend": "grapheme (character-level); IPA is not used for this smoke run",
+    "training_frontend": "grapheme (character-level); IPA probes are diagnostic only",
     "target_seconds_per_language": target_seconds,
     "base_vocab": str(base_vocab_path),
     "extended_vocab": str(vocab_path),
@@ -259,7 +284,9 @@ config = yaml.safe_load(source.read_text(encoding="utf-8"))
 model = config["model"]
 model["vocab_path"] = str(vocab_path.resolve())
 model["languages"] = list(dict.fromkeys([*(model.get("languages") or []), "bd", "mn", "st", "ck", "gr", "ng"]))
-# Use character input because IPA phonemizers are not configured for all six.
+# The smoke run uses character input. Installing eSpeak does not add G2P voices
+# for languages that eSpeak itself does not support; those probes remain explicit
+# in the report and must not be presented as validated IPA.
 train = config["train"]
 train["ipa_backend"] = "grapheme"
 train["mixed_precision"] = "fp16"
@@ -299,3 +326,9 @@ PY
 
 echo "Six-language smoke run complete. Checkpoints: $CHECKPOINTS"
 echo "Manifest, extended vocab, and validation report: $BUNDLE"
+if [[ -f "$CHECKPOINTS/latest.pt" ]]; then
+  echo "Latest checkpoint verified: $CHECKPOINTS/latest.pt"
+else
+  echo "Training finished but latest.pt was not found under $CHECKPOINTS" >&2
+  exit 1
+fi

@@ -28,8 +28,15 @@ Use Python 3.11/3.12 and install a CUDA-matched PyTorch build first. The upstrea
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
-pip install -e ".[train,phonemizer]"
+pip install -e ".[train]"
 ```
+
+The Python `phonemizer` package is installed with the project. The IPA
+phonemizer also needs the native eSpeak NG library. On Debian or Ubuntu, install
+it with `sudo apt-get install espeak-ng libespeak-ng1`. Installing these tools
+does not provide a G2P voice for every language; check the backend's supported
+language list before selecting IPA for a dataset. The Kaggle six-language smoke
+script installs eSpeak NG automatically and reports unsupported language codes.
 
 The X-Voice DiT source is bundled under `src/x_voice/model/backbones/dit.py` with its upstream modules. X-Voice checkpoint tensors are downloaded from Hugging Face at runtime by `hcfm_tts.models.pretrained`.
 
