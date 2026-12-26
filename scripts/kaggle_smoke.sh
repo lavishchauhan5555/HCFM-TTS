@@ -47,11 +47,15 @@ config["train"]["num_workers"] = 2
 config["train"]["lora_enabled"] = True
 config["train"]["lora_rank"] = 8
 config["train"]["lora_alpha"] = 16
-config["model"]["vocab_path"] = None
+vocab_path = (source.parent / "src" / "vocab_full_ipa.txt").resolve()
+if not vocab_path.is_file():
+    raise FileNotFoundError(f"Project vocabulary file not found: {vocab_path}")
+config["model"]["vocab_path"] = str(vocab_path)
 # LibriSpeech transcripts are plain English; avoid a runtime eSpeak dependency.
 config["train"]["ipa_backend"] = "grapheme"
 target.parent.mkdir(parents=True, exist_ok=True)
 target.write_text(yaml.safe_dump(config, sort_keys=False), encoding="utf-8")
+print(f"Using custom vocabulary: {vocab_path}")
 print(f"Wrote T4 run config: {target}")
 PY
 
