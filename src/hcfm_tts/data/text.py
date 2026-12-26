@@ -237,8 +237,16 @@ class XVoiceTextTokenizer:
         language: str = "en",
         ipa_backend: str = "phonemizer",
     ) -> list[int]:
-        ipa = phonemize_text(text, language=language, ipa_backend=ipa_backend)
-        tokens = tokenize_ipa_v6(ipa)
+        normalized_input = _normalize_text(text)
+        explicit_ipa = normalized_input.startswith(_IPA_MARKERS)
+        ipa = phonemize_text(normalized_input, language=language, ipa_backend=ipa_backend)
+        if ipa_backend == "grapheme" and not explicit_ipa:
+            # Grapheme mode represents plain text as individual vocabulary
+            # characters. Do not first join an entire alphabetic word into an
+            # OOV token and then rely on the fallback to split it again.
+            tokens = list(ipa)
+        else:
+            tokens = tokenize_ipa_v6(ipa)
         if not tokens:
             raise ValueError("Text frontend produced no X-Voice tokens.")
 
@@ -258,7 +266,7 @@ class XVoiceTextTokenizer:
             examples = ", ".join(repr(token) for token in sorted(new_oov_tokens)[:8])
             _LOGGER.warning(
                 "X-Voice vocab does not contain %d token(s), including %s; "
-                "using character fallback and <pad> for unknown characters.",
+                "using character fallback; unknown characters map to <pad>.",
                 len(new_oov_tokens),
                 examples,
             )
